@@ -6,6 +6,8 @@ import asyncio
 import re
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import blake2s
@@ -14,6 +16,7 @@ from math import isfinite
 from loguru import logger
 
 from gram_rate import GramQuote, GramRate
+from listing_estimate import ListingEstimate, estimate_from_listings
 from listing_history import ListingHistory
 from price_estimate import estimate
 from sale_history import HistoryResult, SaleHistory
@@ -28,6 +31,18 @@ MAX_CACHE_ENTRIES = 512
 ALERT_ENRICHMENT_WAIT = 0.8
 SALE_ENRICHMENT_WAIT = 2.0
 MAX_HISTORY_DETAILS = 3
+LIVE_LISTING_TTL = 25.0
+LIVE_REQUEST_SPACING = 10.0
+ListingFetch = Callable[[object], Awaitable[list | None]]
+
+
+@dataclass(frozen=True, slots=True)
+class _LotDetails:
+    lot: object
+    previous: object
+    sampled: tuple
+    sampled_until: float
+    fetch: ListingFetch | None
 
 
 class MarketInsights:
@@ -45,6 +60,9 @@ class MarketInsights:
         self._exact: OrderedDict = OrderedDict()
         self._similar: OrderedDict = OrderedDict()
         self._details: OrderedDict = OrderedDict()
+        self._active_asks: OrderedDict = OrderedDict()
+        self._ask_tasks: dict[tuple, asyncio.Task] = {}
+        self._next_ask_by_market: dict[str, float] = {}
         self._recording_enabled = False
 
     async def open(self) -> None:
@@ -55,10 +73,11 @@ class MarketInsights:
         else:
             self._recording_enabled = True
             logger.info("История наблюдаемых выставлений включена")
+        logger.info("Оценка по активным выставлениям включена")
         self._schedule_quote()
 
     async def close(self) -> None:
-        pending = list(self._lookups.values())
+        pending = [*self._lookups.values(), *self._ask_tasks.values()]
         if self._quote_task is not None:
             pending.append(self._quote_task)
         for task in pending:
@@ -67,7 +86,9 @@ class MarketInsights:
             await asyncio.gather(*pending, return_exceptions=True)
         await self.listings.close()
 
-    async def annotate(self, lots: list, nearby: list) -> dict[tuple[str, str], list[str]]:
+    async def annotate(
+        self, lots: list, nearby: list, *, comparable_fetch: ListingFetch | None = None,
+    ) -> dict[tuple[str, str], list[str]]:
         pending = []
         sale_tasks = []
         if lots:
@@ -77,6 +98,7 @@ class MarketInsights:
             if self.has_sale_access:
                 sale_tasks = self._schedule_sales(lots)
                 pending.extend(sale_tasks)
+            pending.extend(self._schedule_asks(lots, comparable_fetch))
 
         observed = {}
         if self._recording_enabled and (lots or nearby):
@@ -86,14 +108,48 @@ class MarketInsights:
                 logger.debug("Не удалось сохранить выставления ({})", type(error).__name__)
         if pending:
             await asyncio.wait(pending, timeout=SALE_ENRICHMENT_WAIT if sale_tasks else ALERT_ENRICHMENT_WAIT)
+        sampled = tuple(nearby)
+        sampled_until = time.monotonic() + LIVE_LISTING_TTL
         for lot in lots:
             previous = observed.get((lot.market, lot.id))
-            if previous is not None or (self.has_sale_access and lot.number and lot.collection):
-                self._put(self._details, self._detail_key(lot), (lot, previous), 3600)
+            if previous is not None or ((self.has_sale_access or comparable_fetch) and lot.number and lot.collection):
+                detail = _LotDetails(lot, previous, sampled, sampled_until, comparable_fetch)
+                self._put(self._details, self._detail_key(lot), detail, 3600)
         return {
-            (lot.market, lot.id): self._notes(lot, observed.get((lot.market, lot.id)))
+            (lot.market, lot.id): self._notes(lot, observed.get((lot.market, lot.id)), sampled)
             for lot in lots
         }
+
+    def _schedule_asks(self, lots: list, fetch: ListingFetch | None) -> list[asyncio.Task]:
+        if fetch is None:
+            return []
+        pending = []
+        for lot in lots:
+            if not (lot.collection and lot.model and lot.backdrop and _serial_class(lot.number)):
+                continue
+            key = self._ask_key(lot)
+            if self._get(self._active_asks, key) is not None:
+                continue
+            task = self._ask_tasks.get(key)
+            now = time.monotonic()
+            if task is None and now >= self._next_ask_by_market.get(lot.market, 0.0):
+                self._next_ask_by_market[lot.market] = now + LIVE_REQUEST_SPACING
+                task = asyncio.create_task(self._refresh_asks(lot, key, fetch))
+                self._ask_tasks[key] = task
+            if task is not None:
+                pending.append(task)
+        return pending
+
+    async def _refresh_asks(self, lot, key: tuple, fetch: ListingFetch) -> None:
+        try:
+            rows = await asyncio.wait_for(fetch(lot), timeout=3.5)
+        except Exception as error:
+            logger.debug("Оценка текущих выставлений недоступна ({})", type(error).__name__)
+        else:
+            if rows is not None:
+                self._put(self._active_asks, key, tuple(rows), LIVE_LISTING_TTL)
+        finally:
+            self._ask_tasks.pop(key, None)
 
     def _schedule_quote(self) -> None:
         if time.monotonic() >= self._next_quote_refresh and (
@@ -179,6 +235,10 @@ class MarketInsights:
         return lot.collection.casefold(), lot.model.casefold(), lot.backdrop.casefold()
 
     @staticmethod
+    def _ask_key(lot) -> tuple:
+        return (lot.market, *MarketInsights._similar_key(lot), lot.symbol.casefold())
+
+    @staticmethod
     def _detail_key(lot) -> str:
         return blake2s(f"{lot.market}:{lot.id}".encode("utf-8"), digest_size=12).hexdigest()
 
@@ -190,15 +250,20 @@ class MarketInsights:
         context = self._get(self._details, key)
         if context is None:
             return None
-        lot, previous = context
-        is_loading = False
+        lot = context.lot
+        previous = context.previous
+        pending = self._schedule_asks([lot], context.fetch)
         if self.has_sale_access:
-            pending = self._schedule_sales([lot])
-            if pending:
-                _, waiting = await asyncio.wait(pending, timeout=5)
-                is_loading = bool(waiting)
+            pending.extend(self._schedule_sales([lot]))
+        waiting = []
+        if pending:
+            _, waiting = await asyncio.wait(pending, timeout=5)
 
-        text = [f"История {lot.collection[:80]} #{str(lot.number)[:18]}"]
+        text = [f"{lot.collection[:80]} #{str(lot.number)[:18]}"]
+        sampled = context.sampled if context.sampled_until > time.monotonic() else ()
+        if lot.price_ton is not None:
+            text.append(f"Цена в алерте: {_amount(lot.price_ton)} {lot.price_unit}")
+        text.append(self._verdict(lot, sampled))
         exact = self._get(self._exact, self._exact_key(lot)) or []
         similar = self._get(self._similar, self._similar_key(lot)) or []
         lines = []
@@ -216,11 +281,11 @@ class MarketInsights:
                 f"Ранее выставляли · замечено {_date(previous.observed_at)} · "
                 f"{_market_name(previous.market)} · {_amount(previous.price)} GRAM"
             )
-        if is_loading:
+        if waiting:
             lines.append("Источник ещё отвечает. Проверь историю через несколько секунд.")
-        return "\n".join(text + (lines or ["Пока нет подтверждённых данных по этому подарку."]))
+        return "\n".join(text + lines)
 
-    def _notes(self, lot, observed) -> list[str]:
+    def _notes(self, lot, observed, sampled=()) -> list[str]:
         price = lot.price_ton
         if lot.price_unit.upper() not in NATIVE_UNITS or price is None or not isfinite(price) or price <= 0:
             return []
@@ -229,7 +294,6 @@ class MarketInsights:
             lines.append(_rate_note(price, self._quote))
 
         exact = self._get(self._exact, self._exact_key(lot)) or []
-        comparable = self._get(self._similar, self._similar_key(lot)) or []
         latest = max((sale for sale in exact if sale.currency.upper() in NATIVE_UNITS),
                      key=lambda sale: sale.sold_at, default=None)
         if latest is not None:
@@ -240,6 +304,11 @@ class MarketInsights:
         elif observed is not None:
             lines.append(f"Ранее выставляли: {_amount(observed.price)} GRAM · замечено {_date(observed.observed_at)}")
 
+        lines.append(self._verdict(lot, sampled))
+        return lines
+
+    def _verdict(self, lot, sampled) -> str:
+        comparable = self._get(self._similar, self._similar_key(lot)) or []
         if comparable and lot.model and lot.backdrop:
             serial_class = _serial_class(lot.number)
             rows = [
@@ -252,7 +321,7 @@ class MarketInsights:
             # The Portals listing price is what the buyer pays. Budget 2% for a later Portals sale.
             portals = lot.market.casefold() == "portals"
             result = estimate(
-                price, "GRAM", rows, collection=lot.collection, model=lot.model,
+                lot.price_ton, "GRAM", rows, collection=lot.collection, model=lot.model,
                 background=lot.backdrop,
                 number=lot.number,
                 purchase_fee=Decimal("0") if portals else None,
@@ -260,10 +329,11 @@ class MarketInsights:
             )
             note = _estimate_note(result)
             if note:
-                lines.append(note)
-                return lines
-        lines.append("Оценка: мало данных о продажах")
-        return lines
+                return note
+
+        fetched = self._get(self._active_asks, self._ask_key(lot))
+        rows = fetched if fetched is not None else sampled
+        return _listing_note(estimate_from_listings(lot, rows, floor=lot.floor_ton))
 
 
 def _rate_note(price: float, quote: GramQuote) -> str:
@@ -288,6 +358,24 @@ def _estimate_note(result) -> str:
     if adjusted is not None:
         detail += f" ({adjusted:+.0f}% при комиссии 2%)"
     return f"{label} · {detail} · {result.comparable_count} продаж за {result.window_days} дн."
+
+
+def _listing_note(result: ListingEstimate) -> str:
+    labels = {"consider": "Стоит рассмотреть", "wait": "Подождать",
+              "above_market": "Пропустить по этой цене", "insufficient": "Подождать"}
+    label = labels[result.state]
+    if result.basis == "comparable_listings" and result.reference_price is not None:
+        cheapest = _amount(result.cheapest_price)
+        if result.reason == "cheaper_matching_listing":
+            return f"{label} · есть похожий за {cheapest} {result.currency}"
+        traits = "схожие узоры по редкости" if result.symbol_match == "similar_rarity" else "тот же узор"
+        return (
+            f"{label} · {result.delta_percent:+.0f}% к медиане выставлений · "
+            f"{result.comparable_count} аналогов от {cheapest} {result.currency} · {traits}"
+        )
+    if result.basis == "collection_floor" and result.reference_price is not None:
+        return f"{label} · флор коллекции {_amount(result.reference_price)} {result.currency} · мало аналогов"
+    return f"{label} · мало сопоставимых лотов и продаж"
 
 
 def _amount(value) -> str:

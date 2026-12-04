@@ -73,7 +73,7 @@ async def send_lot(
     text = format_lot(lot, notes)
     kb = lot_keyboard(lot, private_chat=private_chat)
     if private_chat and history_callback:
-        kb.inline_keyboard.append([InlineKeyboardButton(text="История подарка", callback_data=history_callback)])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Цена и история", callback_data=history_callback)])
     try:
         if lot.photo_url and len(text.encode("utf-16-le")) // 2 <= 1024:
             try:

@@ -17,14 +17,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlencode
+from uuid import UUID
 
 from curl_cffi.requests import AsyncSession
 from loguru import logger
@@ -41,6 +44,12 @@ AUTH_FAIL = (
     "скопируй ключ целиком и вставь в .env в AUTH_TOKEN. "
     "Префикс «partners» писать не нужно. Перезапусти start.bat."
 )
+_COMPARABLE_LIMIT = 16
+_COMPARABLE_TIMEOUT = 2.0
+_COMPARABLE_COOLDOWN = 15.0
+_COMPARABLE_CACHE_TTL = 20.0
+_COMPARABLE_CACHE_SIZE = 64
+_ACCOUNT_INTERVAL = 1.05
 
 
 @dataclass
@@ -90,6 +99,11 @@ class PortalsParser:
         self.latest: list[Lot] = []
         self._pause_until = 0.0
         self._auth_notice_at = 0.0
+        self._feed_inflight = False
+        self._last_feed_finished: float | None = None
+        self._comparable_inflight = False
+        self._next_comparable = 0.0
+        self._comparable_cache: OrderedDict[tuple[str, ...], tuple[float, tuple[Lot, ...]]] = OrderedDict()
 
     async def start(self) -> None:
         # chrome-отпечаток: у Portals тоже стоит защита от голых запросов
@@ -174,12 +188,7 @@ class PortalsParser:
         except json.JSONDecodeError:
             logger.warning("Portals вернул не json")
             return []
-        gifts: Any = data
-        if isinstance(data, dict):
-            gifts = data.get("results") or data.get("nfts") or data.get("gifts") or []
-        if not isinstance(gifts, list):
-            return []
-        return [item for item in gifts if isinstance(item, dict)]
+        return _gift_rows(data) or []
 
     def _request_kwargs(self) -> dict[str, Any]:
         return {
@@ -212,6 +221,7 @@ class PortalsParser:
             return []
 
         url = self.search_url()
+        self._feed_inflight = True
         try:
             started = time.perf_counter()
             resp = await self.session.get(url, **self._request_kwargs())
@@ -221,6 +231,9 @@ class PortalsParser:
             self.last_error = type(exc).__name__
             logger.warning("[PORTALS] ошибка запроса ({})", self.last_error)
             return []
+        finally:
+            self._last_feed_finished = time.monotonic()
+            self._feed_inflight = False
 
         status = resp.status_code
         if status in (401, 403):
@@ -249,6 +262,124 @@ class PortalsParser:
             print(msg, flush=True)
             logger.info(msg)
         return items
+
+    async def comparable_listings(self, lot: Lot) -> list[Lot] | None:
+        """Returns a recent sample of active listings with the same model and backdrop."""
+        if not self.enabled or not self.token or self.session is None:
+            return None
+        if time.time() < self._pause_until:
+            return None
+
+        collection_id = _collection_uuid(lot.raw) if lot.market == "Portals" else ""
+        collection = (lot.collection or lot.title).strip()
+        model = lot.model.strip()
+        backdrop = lot.backdrop.strip()
+        if not model or not backdrop or not (collection_id or collection):
+            return None
+        if any(len(label) > 160 for label in (collection, model, backdrop)):
+            return None
+
+        # parse_lot substitutes the title for a missing model in the regular feed.
+        if lot.market == "Portals" and lot.raw and lot.model == lot.title and not _attribute(lot.raw, "model")[0]:
+            return None
+        collection_key = _comparison_label(collection)
+        model_key = _comparison_label(model)
+        backdrop_key = _comparison_label(backdrop)
+        key = (collection_id, collection_key, model_key, backdrop_key)
+        now = time.monotonic()
+        cached = self._comparable_cache.get(key)
+        if cached and now - cached[0] < _COMPARABLE_CACHE_TTL:
+            self._comparable_cache.move_to_end(key)
+            return list(cached[1])
+        if self._feed_inflight or self._comparable_inflight or now < self._next_comparable:
+            return None
+
+        feed_finished = self._last_feed_finished
+        delay = max(0.0, feed_finished + _ACCOUNT_INTERVAL - now) if feed_finished is not None else 0.0
+        # Leave space for the next regular feed request under the free account limit.
+        if feed_finished is not None and now + delay + _ACCOUNT_INTERVAL > feed_finished + config.CHECK_INTERVAL:
+            return None
+
+        self._comparable_inflight = True
+        try:
+            if delay:
+                await asyncio.sleep(delay)
+            if not self.enabled or self._feed_inflight or self._last_feed_finished != feed_finished:
+                return None
+            if time.time() < self._pause_until:
+                return None
+            self._next_comparable = time.monotonic() + _COMPARABLE_COOLDOWN
+            rows = await self._fetch_comparables(collection_id, collection, model, backdrop)
+            if rows is None:
+                return None
+            candidates = []
+            seen = set()
+            for entry in rows[:_COMPARABLE_LIMIT]:
+                candidate_id = _collection_uuid(entry)
+                if collection_id and candidate_id and candidate_id != collection_id:
+                    continue
+                if entry.get("status", "listed") != "listed":
+                    continue
+                if _comparison_label(_attribute(entry, "model")[0]) != model_key:
+                    continue
+                if _comparison_label(_attribute(entry, "backdrop")[0]) != backdrop_key:
+                    continue
+                amount = entry.get("price")
+                try:
+                    candidate = self.parse_lot(entry)
+                    if candidate is None or candidate.id in seen:
+                        continue
+                    # The Partners API publishes decimal GRAM, including large amounts.
+                    value = _as_float(amount) if self.mode == "partners" else candidate.price_ton
+                except (OverflowError, TypeError, ValueError):
+                    continue
+                if (not collection_id or not candidate_id) and _comparison_label(candidate.collection) != collection_key:
+                    continue
+                if isinstance(amount, bool) or value is None or not math.isfinite(value) or value <= 0:
+                    continue
+                candidate.price_ton = value
+                candidate.price_unit = "GRAM"
+                seen.add(candidate.id)
+                candidates.append(candidate)
+
+            candidates.sort(key=lambda item: item.price_ton)
+            self._comparable_cache[key] = (time.monotonic(), tuple(candidates))
+            self._comparable_cache.move_to_end(key)
+            if len(self._comparable_cache) > _COMPARABLE_CACHE_SIZE:
+                self._comparable_cache.popitem(last=False)
+            return candidates
+        finally:
+            self._comparable_inflight = False
+
+    async def _fetch_comparables(
+        self, collection_id: str, collection: str, model: str, backdrop: str,
+    ) -> list[dict[str, Any]] | None:
+        if self.session is None:
+            return None
+        params = {
+            "offset": "0", "limit": str(_COMPARABLE_LIMIT), "status": "listed", "sort_by": "price asc",
+            "filter_by_models": model, "filter_by_backdrops": backdrop,
+        }
+        if collection_id:
+            params["collection_ids" if self.mode == "web" else "collection_id"] = collection_id
+        else:
+            params["name_filter"] = collection
+        prefix = "/api" if self.mode == "web" else "/partners"
+        url = f"https://portal-market.com{prefix}/nfts/search?{urlencode(params)}"
+        try:
+            response = await self.session.get(
+                url, **self._request_kwargs(), timeout=_COMPARABLE_TIMEOUT, allow_redirects=False,
+            )
+            if response.status_code == 429:
+                delay = retry_after_seconds(response.headers.get("Retry-After") or response.headers.get("X-RateLimit-Reset"))
+                self._next_comparable = max(self._next_comparable, time.monotonic() + delay)
+                return None
+            if response.status_code != 200 or len(response.content) > 512 * 1024:
+                return None
+            return _gift_rows(json.loads(response.content))
+        except Exception as error:
+            logger.debug("[PORTALS] аналоги временно недоступны ({})", type(error).__name__)
+            return None
 
     def parse_lot(self, raw: dict[str, Any]) -> Lot | None:
         lot_id = _first(raw, "id", "nft_id", "nftId")
@@ -351,6 +482,31 @@ class PortalsParser:
             print(msg, flush=True)
             logger.info(msg)
         return fresh
+
+
+def _gift_rows(data: Any) -> list[dict[str, Any]] | None:
+    if isinstance(data, dict):
+        results, nfts, gifts = (data.get(key) for key in ("results", "nfts", "gifts"))
+        data = results or nfts or gifts
+        if data is None and (isinstance(results, list) or isinstance(nfts, list)):
+            return []
+    if not isinstance(data, list):
+        return None
+    return [item for item in data if isinstance(item, dict)]
+
+
+def _collection_uuid(raw: dict[str, Any]) -> str:
+    value = raw.get("collection_id") or raw.get("collectionId")
+    if not isinstance(value, str):
+        return ""
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return ""
+
+
+def _comparison_label(label: str) -> str:
+    return " ".join(label.split()).casefold()
 
 
 def retry_after_seconds(value: str | None) -> float:

@@ -27,6 +27,9 @@ FLOOR_CACHE_SECONDS = 60
 FLOOR_MISS_SECONDS = 20
 FLOOR_LOOKUP_LIMIT = 4
 FLOOR_LOOKUP_TIMEOUT = 2.5
+COMPARABLE_LIMIT = 20
+COMPARABLE_TIMEOUT = 2.5
+COMPARABLE_SYMBOL_MIN = 3
 
 SALE_URL = "https://api.tgmrkt.io/api/v1/gifts/saling"
 ME_URL = "https://api.tgmrkt.io/api/v1/me"
@@ -90,6 +93,8 @@ class MRKTParser:
         self._auth_notice_at = 0.0
         self._floor_retry_after = 0.0
         self._collection_floors: dict[str, tuple[float | None, float]] = {}
+        self._comparable_retry_after = 0.0
+        self._comparable_active = False
 
     async def start(self) -> None:
         if not UUID_RE.fullmatch(self.token):
@@ -278,6 +283,93 @@ class MRKTParser:
                     return floor
         return None
 
+    async def comparable_listings(self, lot: Lot) -> list[Lot] | None:
+        """Return active same-trait asks. None marks a deferred or failed query."""
+        collection, model, backdrop = (
+            (value or "").strip() for value in (lot.collection, lot.model, lot.backdrop)
+        )
+        if not (collection and model and backdrop):
+            return None
+
+        session = self.session
+        now = time.monotonic()
+        if (
+            session is None or not UUID_RE.fullmatch(self.token)
+            or time.time() < self._pause_until
+            or now < max(self._floor_retry_after, self._comparable_retry_after)
+            or self._comparable_active
+        ):
+            return None
+
+        payload = self._payload() | {
+            "collectionNames": [collection],
+            "modelNames": [model],
+            "backdropNames": [backdrop],
+            "count": COMPARABLE_LIMIT,
+            "ordering": "Price",
+            "lowToHigh": True,
+        }
+        self._comparable_active = True
+        try:
+            response = await asyncio.wait_for(
+                session.post(
+                    SALE_URL,
+                    **self._request_kwargs({
+                        "json": payload, "timeout": COMPARABLE_TIMEOUT, "allow_redirects": False,
+                    }),
+                ),
+                timeout=COMPARABLE_TIMEOUT,
+            )
+        except Exception as error:
+            logger.debug("[MRKT] запрос похожих лотов: {}", type(error).__name__)
+            return None
+        finally:
+            self._comparable_active = False
+
+        if response.status_code == 429:
+            delay = retry_after_seconds(response.headers.get("Retry-After"))
+            self._comparable_retry_after = time.monotonic() + delay
+            return None
+        if response.status_code != 200:
+            return None
+        try:
+            items = json.loads(response.text or "")
+        except (TypeError, ValueError):
+            return None
+        if isinstance(items, dict):
+            gifts = items.get("gifts")
+            items = gifts if isinstance(gifts, list) else items.get("items")
+        if not isinstance(items, list):
+            return None
+
+        exact_traits = _trait_key(collection, model, backdrop)
+        offers = {}
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            source_price = _first(raw, "salePrice", "price", "amount", "priceNanoTONs")
+            if isinstance(source_price, bool):
+                continue
+            try:
+                listed = self.parse_lot(raw)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if (
+                listed is None
+                or _trait_key(listed.collection, listed.model, listed.backdrop) != exact_traits
+                or listed.price_ton is None or not math.isfinite(listed.price_ton) or listed.price_ton <= 0
+            ):
+                continue
+            offers[listed.id] = listed
+
+        prices = sorted(offers.values(), key=lambda item: item.price_ton)[:COMPARABLE_LIMIT]
+        symbol = (lot.symbol or "").strip().casefold()
+        if symbol:
+            same_symbol = [item for item in prices if item.symbol.strip().casefold() == symbol]
+            if len(same_symbol) >= COMPARABLE_SYMBOL_MIN:
+                return same_symbol
+        return prices
+
     async def _fill_missing_floors(self, lots: list[Lot]) -> None:
         pending: dict[str, str] = {}
         now = time.monotonic()
@@ -404,6 +496,10 @@ class MRKTParser:
 def _seen_key(lot_id: str) -> str:
     """в общей базе id MRKT и Portals не должны сталкиваться."""
     return f"mrkt:{lot_id}"
+
+
+def _trait_key(collection: str, model: str, backdrop: str) -> tuple[str, str, str]:
+    return collection.strip().casefold(), model.strip().casefold(), backdrop.strip().casefold()
 
 
 def _collection_name(raw: dict[str, Any]) -> str:

@@ -189,7 +189,9 @@ async def _deliver(
     deliveries = [(lot, [user for user in users if user.matches(lot)]) for lot in lots]
     outgoing = [lot for lot, recipients in deliveries if recipients]
     try:
-        notes = await insights.annotate(outgoing, lots + parser.latest)
+        notes = await insights.annotate(
+            outgoing, lots + parser.latest, comparable_fetch=parser.comparable_listings,
+        )
     except Exception as error:
         logger.debug("Дополнительные данные лота недоступны ({})", type(error).__name__)
         notes = {}
@@ -230,7 +232,7 @@ async def show_sale_history(callback: CallbackQuery, insights: MarketInsights) -
         return
     await callback.answer()
     text = await insights.detail_text((callback.data or "").removeprefix("sale:"))
-    await message.answer(text or "История этой карточки устарела. Открой свежий алерт.", parse_mode=None)
+    await message.answer(text or "Данные этой карточки устарели. Открой свежий алерт.", parse_mode=None)
 
 
 async def monitor_loop(
