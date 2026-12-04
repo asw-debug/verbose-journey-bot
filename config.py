@@ -95,6 +95,11 @@ AUTH_TOKEN = PORTALS_TOKEN
 MRKT_TOKEN = _env("MRKT_TOKEN")
 MRKT_ITEM_URL_TEMPLATE = _env("MRKT_ITEM_URL_TEMPLATE") or "https://t.me/mrkt/app?startapp={id}"
 
+# Отдельные ключи источников истории и котировок. Сессионные ключи маркетов здесь не используются.
+COINGECKO_DEMO_API_KEY = _env("COINGECKO_DEMO_API_KEY")
+PORTALS_HISTORY_API_KEY = _env("PORTALS_HISTORY_API_KEY")
+SWIFT_HISTORY_API_KEY = _env("SWIFT_HISTORY_API_KEY")
+
 # partners — официальный ключ (рекомендуется).
 # web — заголовок tma из мини-приложения, живёт несколько дней.
 # auto — сами поймём по виду токена.

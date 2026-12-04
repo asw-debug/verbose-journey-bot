@@ -6,6 +6,7 @@ from html import escape
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.types import InlineKeyboardButton
 from loguru import logger
 
 import config
@@ -13,7 +14,7 @@ from links import html_href
 from parser import Lot
 
 
-def format_lot(lot: Lot) -> str:
+def format_lot(lot: Lot, notes: list[str] | None = None) -> str:
     title = _esc(lot.title)
     # заголовок сразу кликабельный — ведёт на конкретный лот в webapp
     market = getattr(lot, "market", "Portals")
@@ -53,6 +54,8 @@ def format_lot(lot: Lot) -> str:
             sign = "+" if lot.discount_percent < 0 else "−"
             floor_line += f" ({sign}{abs(lot.discount_percent):.1f}% к флору)"
         lines.append(floor_line)
+    if notes:
+        lines.extend(_esc(note) for note in notes)
     lines.append(f'<a href="{item_url}">открыть лот на {_esc(market)}</a>')
     nft_url = getattr(lot, "nft_url", "")
     if nft_url:
@@ -60,14 +63,19 @@ def format_lot(lot: Lot) -> str:
     return "\n".join(lines)
 
 
-async def send_lot(bot: Bot, chat_id: int, lot: Lot, private_chat: bool) -> bool:
+async def send_lot(
+    bot: Bot, chat_id: int, lot: Lot, private_chat: bool, *,
+    notes: list[str] | None = None, history_callback: str | None = None,
+) -> bool:
     """true если ушло. false если человек заблокировал бота или чат недоступен."""
     from handlers.keyboards import lot_keyboard
 
-    text = format_lot(lot)
+    text = format_lot(lot, notes)
     kb = lot_keyboard(lot, private_chat=private_chat)
+    if private_chat and history_callback:
+        kb.inline_keyboard.append([InlineKeyboardButton(text="История подарка", callback_data=history_callback)])
     try:
-        if lot.photo_url:
+        if lot.photo_url and len(text.encode("utf-16-le")) // 2 <= 1024:
             try:
                 await bot.send_photo(
                     chat_id=chat_id,

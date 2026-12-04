@@ -12,8 +12,9 @@ from contextlib import AsyncExitStack
 from itertools import zip_longest
 from pathlib import Path
 
+from aiohttp import ClientSession, DummyCookieJar
 from aiohttp.client_exceptions import ClientConnectorError, ServerDisconnectedError
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
@@ -26,13 +27,18 @@ from aiogram.exceptions import (
 )
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.methods import GetUpdates
+from aiogram.types import CallbackQuery, Message
 from loguru import logger
 
 import config
 from alerts import send_lot
+from gram_rate import GramRate
 from handlers import router
+from listing_history import ListingHistory
+from market_insights import MarketInsights
 from parser import PortalsParser
 from parser_mrkt import MRKTParser
+from sale_history import SaleHistory
 from storage import Storage
 
 PROGRESS_REPORT_SECONDS = 10
@@ -159,26 +165,44 @@ async def wait_with_progress(delay: float, progress: Callable[[], None]) -> None
         progress()
 
 
-async def send_alert(bot: Bot, user_id: int, lot, progress: Callable[[], None]) -> bool:
+async def send_alert(
+    bot: Bot, user_id: int, lot, progress: Callable[[], None], notes: list[str] | None = None,
+    history_callback: str | None = None,
+) -> bool:
     while True:
         progress()
         try:
-            return await send_lot(bot, user_id, lot, private_chat=True)
+            return await send_lot(
+                bot, user_id, lot, private_chat=True, notes=notes, history_callback=history_callback,
+            )
         except TelegramRetryAfter as error:
             delay = max(1, error.retry_after)
             logger.warning("Telegram временно ограничил отправку алертов, повтор через {} сек", delay)
             await wait_with_progress(delay, progress)
 
 
-async def _deliver(bot: Bot, storage: Storage, parser, lots: list, progress: Callable[[], None]) -> None:
-    users = await storage.list_active_users()
-    for lot in lots:
+async def _deliver(
+    bot: Bot, storage: Storage, parser, lots: list, progress: Callable[[], None],
+    insights: MarketInsights,
+) -> None:
+    users = await storage.list_active_users() if lots else []
+    deliveries = [(lot, [user for user in users if user.matches(lot)]) for lot in lots]
+    outgoing = [lot for lot, recipients in deliveries if recipients]
+    try:
+        notes = await insights.annotate(outgoing, lots + parser.latest)
+    except Exception as error:
+        logger.debug("Дополнительные данные лота недоступны ({})", type(error).__name__)
+        notes = {}
+    for lot, recipients in deliveries:
+        if not recipients:
+            continue
         sent = False
-        for user in users:
-            if not user.matches(lot):
-                continue
+        history_callback = insights.detail_callback(lot)
+        for user in recipients:
             try:
-                ok = await send_alert(bot, user.user_id, lot, progress)
+                ok = await send_alert(
+                    bot, user.user_id, lot, progress, notes.get((lot.market, lot.id)), history_callback,
+                )
                 if ok:
                     sent = True
                 else:
@@ -199,8 +223,19 @@ async def _deliver(bot: Bot, storage: Storage, parser, lots: list, progress: Cal
             logger.info("[{}] Telegram принял алерт", lot.market)
 
 
+async def show_sale_history(callback: CallbackQuery, insights: MarketInsights) -> None:
+    message = callback.message
+    if not isinstance(message, Message) or message.chat.type != "private" or message.chat.id != callback.from_user.id:
+        await callback.answer()
+        return
+    await callback.answer()
+    text = await insights.detail_text((callback.data or "").removeprefix("sale:"))
+    await message.answer(text or "История этой карточки устарела. Открой свежий алерт.", parse_mode=None)
+
+
 async def monitor_loop(
     bot: Bot, markets: Markets, storage: Storage, progress: Callable[[], None],
+    insights: MarketInsights,
 ) -> None:
     """сначала Portals, потом MRKT. пауза одного рынка не останавливает второй."""
     while True:
@@ -213,7 +248,7 @@ async def monitor_loop(
                         continue
                     progress()
                     lots = await parser.poll_new()
-                    await _deliver(bot, storage, parser, lots, progress)
+                    await _deliver(bot, storage, parser, lots, progress, insights)
         except asyncio.CancelledError:
             raise
         except NETWORK_ERRORS as exc:
@@ -287,7 +322,24 @@ async def main(
         for parser in markets.parsers:
             await parser.start()
 
-        task = asyncio.create_task(monitor_loop(bot, markets, storage, market_progress), name="gift-monitor")
+        http = await stack.enter_async_context(ClientSession(cookie_jar=DummyCookieJar(), trust_env=False))
+        portals_key = config.PORTALS_HISTORY_API_KEY
+        if portals_key and not portals_key.lower().startswith("partners "):
+            portals_key = f"partners {portals_key}"
+        sales = SaleHistory(http, swift_api_key=config.SWIFT_HISTORY_API_KEY, portals_auth=portals_key)
+        logger.info("Источник истории продаж {}", "настроен" if sales.configured else "не настроен")
+        insights = MarketInsights(
+            GramRate(http, demo_api_key=config.COINGECKO_DEMO_API_KEY), sales,
+            ListingHistory(config.DATA_DIR / "listing-history.sqlite"),
+            has_sale_access=sales.configured,
+        )
+        stack.push_async_callback(insights.close)
+        await insights.open()
+        dp["insights"] = insights
+        dp.callback_query.register(show_sale_history, F.data.regexp(r"^sale:[0-9a-f]{24}$"))
+        task = asyncio.create_task(
+            monitor_loop(bot, markets, storage, market_progress, insights), name="gift-monitor",
+        )
         logger.info("мониторинг запущен, интервал {} сек", config.CHECK_INTERVAL)
         try:
             await run_polling(dp, bot, telegram_progress)
