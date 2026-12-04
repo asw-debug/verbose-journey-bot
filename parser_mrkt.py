@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -21,6 +23,10 @@ from storage import Storage
 
 # у MRKT цена в нано-TON, 1 TON = 1_000_000_000
 NANO = 1_000_000_000
+FLOOR_CACHE_SECONDS = 60
+FLOOR_MISS_SECONDS = 20
+FLOOR_LOOKUP_LIMIT = 4
+FLOOR_LOOKUP_TIMEOUT = 2.5
 
 SALE_URL = "https://api.tgmrkt.io/api/v1/gifts/saling"
 ME_URL = "https://api.tgmrkt.io/api/v1/me"
@@ -82,6 +88,8 @@ class MRKTParser:
         self.latest: list[Lot] = []
         self._pause_until = 0.0
         self._auth_notice_at = 0.0
+        self._floor_retry_after = 0.0
+        self._collection_floors: dict[str, tuple[float | None, float]] = {}
 
     async def start(self) -> None:
         if not UUID_RE.fullmatch(self.token):
@@ -240,6 +248,59 @@ class MRKTParser:
             logger.info(msg)
         return items
 
+    async def _fetch_collection_floor(self, collection_name: str) -> float | None:
+        if self.session is None:
+            return None
+        # MRKT часто оставляет флор пустым в общей ленте и отдаёт его при выборе коллекции.
+        payload = self._payload() | {
+            "collectionNames": [collection_name], "count": 1,
+            "ordering": "Price", "lowToHigh": True,
+        }
+        try:
+            response = await self.session.post(
+                SALE_URL, **self._request_kwargs({"json": payload, "timeout": FLOOR_LOOKUP_TIMEOUT}),
+            )
+        except Exception as error:
+            logger.debug("[MRKT] запрос флора: {}", type(error).__name__)
+            return None
+        if response.status_code == 429:
+            delay = retry_after_seconds(response.headers.get("Retry-After"))
+            self._floor_retry_after = max(self._floor_retry_after, time.monotonic() + delay)
+            return None
+        if response.status_code != 200:
+            return None
+
+        for raw in self._parse_gifts(response.text):
+            name = _collection_name(raw)
+            if name.casefold() == collection_name.casefold():
+                floor = _collection_floor(raw)
+                if floor is not None:
+                    return floor
+        return None
+
+    async def _fill_missing_floors(self, lots: list[Lot]) -> None:
+        pending: dict[str, str] = {}
+        now = time.monotonic()
+        for lot in lots:
+            name = _collection_name(lot.raw)
+            key = name.casefold()
+            if name and lot.price_ton is not None and lot.floor_ton is None and key not in self._collection_floors:
+                pending.setdefault(key, name)
+        if pending and now >= self._floor_retry_after:
+            selected = list(pending.items())[:FLOOR_LOOKUP_LIMIT]
+            floors = await asyncio.gather(*(self._fetch_collection_floor(name) for _, name in selected))
+            for (key, _), floor in zip(selected, floors):
+                lifetime = FLOOR_CACHE_SECONDS if floor is not None else FLOOR_MISS_SECONDS
+                self._collection_floors[key] = (floor, time.monotonic() + lifetime)
+
+        for lot in lots:
+            if lot.floor_ton is None:
+                key = _collection_name(lot.raw).casefold()
+                floor, _ = self._collection_floors.get(key, (None, 0.0))
+                if floor is not None:
+                    lot.floor_ton = floor
+                    lot.discount_percent = _discount(lot.price_ton, floor)
+
     def parse_lot(self, raw: dict[str, Any]) -> Lot | None:
         attrs = raw.get("attributes") if isinstance(raw.get("attributes"), dict) else {}
         lot_id = _first(raw, "item_id", "itemId", "id", "giftId", "giftIdString")
@@ -265,11 +326,7 @@ class MRKTParser:
         if price_nano is not None:
             price_ton = price_nano / NANO if price_nano > 1000 else float(price_nano)
 
-        floor = _number(raw, "floorPriceNanoTONsByCollection", "floorPriceNanoTons", "floorPrice")
-        floor_ton = floor / NANO if floor and floor > 1000 else None
-        discount = None
-        if floor_ton and price_ton and floor_ton > 0:
-            discount = (floor_ton - price_ton) / floor_ton * 100
+        floor_ton = _collection_floor(raw)
 
         return Lot(
             id=lot_id,
@@ -287,7 +344,7 @@ class MRKTParser:
             price_usdt=_number(raw, "priceUsdt", "priceUSDT", "usdPrice"),
             price_stars=_number(raw, "stars", "starsPrice", "priceStars", "salePriceStars"),
             floor_ton=floor_ton,
-            discount_percent=discount,
+            discount_percent=_discount(price_ton, floor_ton),
             photo_url=_photo_url(raw, collection or title, number),
             webapp_url=_mrkt_url(lot_id),
             nft_url=telegram_nft_url(name=raw_name, collection=collection or title, number=number),
@@ -307,6 +364,15 @@ class MRKTParser:
                 continue
             seen_now.add(lot.id)
             lots.append(lot)
+
+        now = time.monotonic()
+        self._collection_floors = {
+            key: quote for key, quote in self._collection_floors.items() if quote[1] > now
+        }
+        for lot in lots:
+            collection_name = _collection_name(lot.raw)
+            if collection_name and lot.floor_ton is not None:
+                self._collection_floors[collection_name.casefold()] = (lot.floor_ton, now + FLOOR_CACHE_SECONDS)
 
         if lots:
             self.last_lot_title = lots[0].title
@@ -328,6 +394,7 @@ class MRKTParser:
             await self.storage.mark_seen(_seen_key(lot.id))
             fresh.append(lot)
         if fresh:
+            await self._fill_missing_floors(fresh)
             msg = f"[MRKT] новых лотов: {len(fresh)}"
             print(msg, flush=True)
             logger.info(msg)
@@ -337,6 +404,27 @@ class MRKTParser:
 def _seen_key(lot_id: str) -> str:
     """в общей базе id MRKT и Portals не должны сталкиваться."""
     return f"mrkt:{lot_id}"
+
+
+def _collection_name(raw: dict[str, Any]) -> str:
+    value = raw.get("collectionName")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _collection_floor(raw: dict[str, Any]) -> float | None:
+    for key in ("floorPriceNanoTONsByCollection", "floorPriceNanoTonsByCollection",
+                "floorPriceNanoTONs", "floorPriceNanoTons"):
+        nano = _number(raw, key)
+        if nano is not None and math.isfinite(nano) and nano > 0:
+            return nano / NANO
+    legacy = _number(raw, "floorPrice")
+    return legacy / NANO if legacy is not None and math.isfinite(legacy) and legacy > 1000 else None
+
+
+def _discount(price: float | None, floor: float | None) -> float | None:
+    if price is None or floor is None or not math.isfinite(price) or price <= 0:
+        return None
+    return (floor - price) / floor * 100
 
 
 def _mrkt_url(item_id: str) -> str:
