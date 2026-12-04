@@ -1,0 +1,7 @@
+aiogram==3.34.0
+aiohttp==3.14.5
+aiohttp-socks==0.12.0
+aiosqlite==0.22.1
+python-dotenv==1.2.4
+loguru==0.8.0
+curl_cffi==0.17.0
