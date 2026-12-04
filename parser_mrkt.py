@@ -10,8 +10,10 @@ import json
 import math
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
+from unicodedata import normalize
 
 from curl_cffi.requests import AsyncSession
 from loguru import logger
@@ -29,7 +31,11 @@ FLOOR_LOOKUP_LIMIT = 4
 FLOOR_LOOKUP_TIMEOUT = 2.5
 COMPARABLE_LIMIT = 20
 COMPARABLE_TIMEOUT = 2.5
-COMPARABLE_SYMBOL_MIN = 3
+BACKDROP_LOOKUP_TIMEOUT = 3.1
+BACKDROP_FOLLOWUP_LIMIT = 5
+BACKDROP_ASKS_TTL = 25
+BACKDROP_ASKS_CACHE_LIMIT = 64
+SPECIAL_BACKDROPS = {"Onyx": "Onyx Black", "Black": "Black"}
 
 SALE_URL = "https://api.tgmrkt.io/api/v1/gifts/saling"
 ME_URL = "https://api.tgmrkt.io/api/v1/me"
@@ -95,6 +101,7 @@ class MRKTParser:
         self._collection_floors: dict[str, tuple[float | None, float]] = {}
         self._comparable_retry_after = 0.0
         self._comparable_active = False
+        self._backdrop_asks: OrderedDict[tuple[str, str, str], tuple[float, tuple[Lot, ...]]] = OrderedDict()
 
     async def start(self) -> None:
         if not UUID_RE.fullmatch(self.token):
@@ -290,7 +297,69 @@ class MRKTParser:
         )
         if not (collection and model and backdrop):
             return None
+        key = _ask_key(collection, model, backdrop)
+        cached = self._backdrop_asks.get(key)
+        if cached is not None and time.monotonic() < cached[0]:
+            return list(cached[1])
+        if _backdrop_key(backdrop) == "onyx black":
+            backdrop = SPECIAL_BACKDROPS["Onyx"]
+        result = await self._ask_page(collection, model, [backdrop])
+        # The estimator applies serial and symbol eligibility after excluding each target.
+        return result[0] if result is not None else None
 
+    async def backdrop_floors(self, lot: Lot) -> dict[str, float] | None:
+        """Return the cheapest active TON asks for the model on the requested backdrops."""
+        collection, model, backdrop = (
+            (value or "").strip() for value in (lot.collection, lot.model, lot.backdrop)
+        )
+        if not (collection and model):
+            return None
+        deadline = time.monotonic() + BACKDROP_LOOKUP_TIMEOUT
+        targets = dict(SPECIAL_BACKDROPS)
+        current = _backdrop_key(backdrop)
+        if backdrop and current not in {_backdrop_key(name) for name in targets.values()}:
+            targets["Current"] = backdrop
+        page = await self._ask_page(collection, model, list(targets.values()))
+        if page is None:
+            return None
+
+        rows, returned = page
+        floors = {}
+        current_rows = [item for item in rows if _backdrop_key(item.backdrop) == current]
+        current_complete = returned < COMPARABLE_LIMIT
+        for label, name in targets.items():
+            floor = _ask_floor(rows, name)
+            # A full merged page can be dominated by a different backdrop.
+            if floor is None and returned >= COMPARABLE_LIMIT:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    followup = await self._ask_page(
+                        collection, model, [name], count=BACKDROP_FOLLOWUP_LIMIT,
+                        timeout=min(COMPARABLE_TIMEOUT, remaining),
+                    )
+                    if followup is not None:
+                        floor = _ask_floor(followup[0], name)
+                        if current == _backdrop_key(name):
+                            current_rows, current_returned = followup
+                            current_complete = current_returned < BACKDROP_FOLLOWUP_LIMIT
+            if floor is not None:
+                floors[label] = floor
+
+        for label, name in SPECIAL_BACKDROPS.items():
+            if current == _backdrop_key(name) and label in floors:
+                floors["Current"] = floors[label]
+        if current and (current_complete or len(current_rows) >= BACKDROP_FOLLOWUP_LIMIT):
+            cache_key = _ask_key(collection, model, backdrop)
+            self._backdrop_asks[cache_key] = (time.monotonic() + BACKDROP_ASKS_TTL, tuple(current_rows))
+            self._backdrop_asks.move_to_end(cache_key)
+            if len(self._backdrop_asks) > BACKDROP_ASKS_CACHE_LIMIT:
+                self._backdrop_asks.popitem(last=False)
+        return floors
+
+    async def _ask_page(
+        self, collection: str, model: str, backdrops: list[str], *,
+        count: int = COMPARABLE_LIMIT, timeout: float = COMPARABLE_TIMEOUT,
+    ) -> tuple[list[Lot], int] | None:
         session = self.session
         now = time.monotonic()
         if (
@@ -304,8 +373,8 @@ class MRKTParser:
         payload = self._payload() | {
             "collectionNames": [collection],
             "modelNames": [model],
-            "backdropNames": [backdrop],
-            "count": COMPARABLE_LIMIT,
+            "backdropNames": backdrops,
+            "count": count,
             "ordering": "Price",
             "lowToHigh": True,
         }
@@ -315,13 +384,13 @@ class MRKTParser:
                 session.post(
                     SALE_URL,
                     **self._request_kwargs({
-                        "json": payload, "timeout": COMPARABLE_TIMEOUT, "allow_redirects": False,
+                        "json": payload, "timeout": timeout, "allow_redirects": False,
                     }),
                 ),
-                timeout=COMPARABLE_TIMEOUT,
+                timeout=timeout,
             )
         except Exception as error:
-            logger.debug("[MRKT] запрос похожих лотов: {}", type(error).__name__)
+            logger.debug("[MRKT] запрос цен активных лотов: {}", type(error).__name__)
             return None
         finally:
             self._comparable_active = False
@@ -342,10 +411,19 @@ class MRKTParser:
         if not isinstance(items, list):
             return None
 
-        exact_traits = _trait_key(collection, model, backdrop)
+        exact_traits = (_label_key(collection), _label_key(model))
+        accepted_backdrops = {_backdrop_key(name) for name in backdrops}
         offers = {}
         for raw in items:
             if not isinstance(raw, dict):
+                continue
+            if _first(raw, "isOnSale", "onSale") is False or _first(raw, "isOnAuction", "onAuction") is True:
+                continue
+            attrs = raw.get("attributes")
+            model_name = _first(raw, "modelName", "modelTitle", "model")
+            if not model_name and isinstance(attrs, dict):
+                model_name = _first(attrs, "model")
+            if not isinstance(model_name, str) or not model_name.strip():
                 continue
             source_price = _first(raw, "salePrice", "price", "amount", "priceNanoTONs")
             if isinstance(source_price, bool):
@@ -356,19 +434,15 @@ class MRKTParser:
                 continue
             if (
                 listed is None
-                or _trait_key(listed.collection, listed.model, listed.backdrop) != exact_traits
+                or (_label_key(listed.collection), _label_key(listed.model)) != exact_traits
+                or _backdrop_key(listed.backdrop) not in accepted_backdrops
                 or listed.price_ton is None or not math.isfinite(listed.price_ton) or listed.price_ton <= 0
             ):
                 continue
             offers[listed.id] = listed
 
-        prices = sorted(offers.values(), key=lambda item: item.price_ton)[:COMPARABLE_LIMIT]
-        symbol = (lot.symbol or "").strip().casefold()
-        if symbol:
-            same_symbol = [item for item in prices if item.symbol.strip().casefold() == symbol]
-            if len(same_symbol) >= COMPARABLE_SYMBOL_MIN:
-                return same_symbol
-        return prices
+        prices = sorted(offers.values(), key=lambda item: item.price_ton)[:count]
+        return prices, len(items)
 
     async def _fill_missing_floors(self, lots: list[Lot]) -> None:
         pending: dict[str, str] = {}
@@ -498,8 +572,22 @@ def _seen_key(lot_id: str) -> str:
     return f"mrkt:{lot_id}"
 
 
-def _trait_key(collection: str, model: str, backdrop: str) -> tuple[str, str, str]:
-    return collection.strip().casefold(), model.strip().casefold(), backdrop.strip().casefold()
+def _label_key(value: str) -> str:
+    return " ".join(normalize("NFKC", value).casefold().split())
+
+
+def _backdrop_key(value: str) -> str:
+    key = _label_key(value)
+    return "onyx black" if key == "onyx" else key
+
+
+def _ask_key(collection: str, model: str, backdrop: str) -> tuple[str, str, str]:
+    return _label_key(collection), _label_key(model), _backdrop_key(backdrop)
+
+
+def _ask_floor(lots: list[Lot], backdrop: str) -> float | None:
+    key = _backdrop_key(backdrop)
+    return next((lot.price_ton for lot in lots if _backdrop_key(lot.backdrop) == key), None)
 
 
 def _collection_name(raw: dict[str, Any]) -> str:

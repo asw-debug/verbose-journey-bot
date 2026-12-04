@@ -9,12 +9,16 @@ from decimal import Decimal, InvalidOperation
 from statistics import median
 from unicodedata import normalize
 
-MIN_COMPARABLES = 3
-MEDIAN_BAND = Decimal("15")
-CHEAPEST_BAND = Decimal("8")
+MIN_EXACT = 3
+MIN_BROADER = 4
+EXACT_MEDIAN_DISCOUNT = Decimal("8")
+EXACT_MEDIAN_PREMIUM = Decimal("12")
 EXACT_CHEAPER_BAND = Decimal("5")
+BROAD_MEDIAN_DISCOUNT = Decimal("15")
+BROAD_CHEAPEST_DISCOUNT = Decimal("10")
+NEAR_FLOOR_BAND = Decimal("3")
 COMMON_RARITY = Decimal("1")  # The parsers express rarity as a percentage.
-SIMILAR_RARITY_RATIO = Decimal("1.25")
+SIMILAR_RARITY_RATIO = Decimal("1.5")
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +33,14 @@ class ListingEstimate:
     cheapest_price: Decimal | None = None
     delta_percent: Decimal | None = None
     symbol_match: str | None = None
+    number_match: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Comparable:
+    price: Decimal
+    same_symbol: bool
+    same_width: bool
 
 
 def _label(value: object) -> str:
@@ -85,6 +97,15 @@ def _similar_symbol(candidate: object, rarity: Decimal | None) -> bool:
     return other is not None and rarity is not None and max(other, rarity) <= min(other, rarity) * SIMILAR_RARITY_RATIO
 
 
+def _nearby_serial(left: str, right: str) -> bool:
+    if len(left) == len(right):
+        return True
+    if min(len(left), len(right)) < 4 or abs(len(left) - len(right)) != 1:
+        return False
+    low, high = sorted((int(left), int(right)))
+    return high <= 3 * low
+
+
 def _traits(lot: object) -> tuple[str, str, str, str, str]:
     return (
         _label(getattr(lot, "market", None)),
@@ -95,9 +116,9 @@ def _traits(lot: object) -> tuple[str, str, str, str, str]:
     )
 
 
-def _peer_prices(
+def _comparables(
     lot: object, peers: Iterable[object], traits: tuple[str, str, str, str, str], serial: str, symbol: str,
-) -> tuple[list[Decimal], list[Decimal]]:
+) -> list[_Comparable]:
     rarity = _common_rarity(lot, "symbol_rarity")
     lot_id = getattr(lot, "id", None)
     observations: dict[str, tuple[Decimal, str] | None] = {}
@@ -105,7 +126,7 @@ def _peer_prices(
         if _traits(candidate) != traits or (lot_id and getattr(candidate, "id", None) == lot_id):
             continue
         number = _serial(getattr(candidate, "number", None))
-        if number == serial or len(number) != len(serial) or not _ordinary_serial(number):
+        if number == serial or not _ordinary_serial(number) or not _nearby_serial(number, serial):
             continue
         other_symbol = _label(getattr(candidate, "symbol", None))
         if not other_symbol or (other_symbol != symbol and not _similar_symbol(candidate, rarity)):
@@ -120,17 +141,55 @@ def _peer_prices(
             # Conflicting asks for the same gift do not establish its current price.
             observations[number] = None
 
-    exact: list[Decimal] = []
-    similar: list[Decimal] = []
-    for observation in observations.values():
-        if observation is not None:
-            price, other_symbol = observation
-            (exact if other_symbol == symbol else similar).append(price)
-    return exact, similar
+    return [
+        _Comparable(observation[0], observation[1] == symbol, len(number) == len(serial))
+        for number, observation in observations.items() if observation is not None
+    ]
 
 
 def _percent(price: Decimal, against: Decimal) -> Decimal:
     return (price - against) * 100 / against
+
+
+def _active_result(
+    price: Decimal, currency: str, peers: list[_Comparable], *, exact: bool,
+) -> ListingEstimate | None:
+    if not peers:
+        return None
+    prices = [peer.price for peer in peers]
+    cheapest = min(prices)
+    nearest = min(prices, key=lambda ask: (abs(price - ask), ask))
+    reference = median(prices)
+    delta = _percent(price, reference)
+    from_cheapest = _percent(price, cheapest)
+    count = len(prices)
+    if exact:
+        if count >= MIN_EXACT and delta >= EXACT_MEDIAN_PREMIUM:
+            state, reason = "above_market", "premium_to_comparable_listings"
+        elif from_cheapest >= EXACT_CHEAPER_BAND:
+            state, reason, reference = "wait", "cheaper_matching_listing", cheapest
+        elif count < MIN_EXACT:
+            return None
+        elif from_cheapest <= -EXACT_CHEAPER_BAND or (from_cheapest <= 0 and delta <= -EXACT_MEDIAN_DISCOUNT):
+            state, reason = "consider", "discount_to_comparable_listings"
+        else:
+            state, reason = "neutral", "comparable_listings_nearby"
+    else:
+        if count < MIN_BROADER:
+            return None
+        if delta <= -BROAD_MEDIAN_DISCOUNT and from_cheapest <= -BROAD_CHEAPEST_DISCOUNT:
+            state, reason = "consider", "discount_to_broader_listings"
+        elif abs(delta) <= BROAD_MEDIAN_DISCOUNT:
+            state, reason = "neutral", "broader_listings_nearby"
+        else:
+            state, reason = "insufficient", "broader_listings_inconclusive"
+    return ListingEstimate(
+        state, "comparable_listings", reason, currency,
+        comparable_count=count, reference_price=reference, nearest_price=nearest,
+        cheapest_price=cheapest, delta_percent=_percent(price, reference),
+        symbol_match="exact" if all(peer.same_symbol for peer in peers) else "similar_rarity",
+        number_match="same_width" if all(peer.same_width for peer in peers) else "nearby_width",
+    )
 
 
 def estimate_from_listings(
@@ -148,53 +207,45 @@ def estimate_from_listings(
     price = _price(getattr(lot, "price_ton", None))
     serial = _serial(getattr(lot, "number", None))
     symbol = _label(getattr(lot, "symbol", None))
-    if price is None or not serial or not symbol or not all(traits) or not re.fullmatch(r"[A-Z]{2,8}", currency):
+    if price is None or not all(traits[:2]) or not re.fullmatch(r"[A-Z]{2,8}", currency):
         return ListingEstimate("insufficient", "none", "missing_lot_details", currency)
-    if not _ordinary_serial(serial):
+
+    ordinary = _ordinary_serial(serial)
+    if serial and not ordinary:
         return ListingEstimate("insufficient", "none", "special_serial", currency)
+    has_traits = bool(symbol and traits[2] and traits[3])
+    peers = _comparables(lot, comparable_lots, traits, serial, symbol) if ordinary and has_traits else []
+    exact = [peer for peer in peers if peer.same_symbol and peer.same_width]
+    exact_result = _active_result(price, currency, exact, exact=True)
+    if exact_result is not None:
+        return exact_result
 
-    exact, similar = _peer_prices(lot, comparable_lots, traits, serial, symbol)
-    if 0 < len(exact) < MIN_COMPARABLES and _percent(price, min(exact)) >= EXACT_CHEAPER_BAND:
-        cheapest = min(exact)
-        return ListingEstimate(
-            "wait", "comparable_listings", "cheaper_matching_listing", currency,
-            comparable_count=len(exact), reference_price=cheapest,
-            nearest_price=min(exact, key=lambda ask: (abs(price - ask), ask)),
-            cheapest_price=cheapest, delta_percent=_percent(price, cheapest), symbol_match="exact",
-        )
-
-    prices = exact if len(exact) >= MIN_COMPARABLES else exact + similar
-    cheapest = min(prices, default=None)
-    nearest = min(prices, key=lambda ask: (abs(price - ask), ask), default=None)
-    symbol_match = "similar_rarity" if similar and len(exact) < MIN_COMPARABLES else "exact"
-    if len(prices) >= MIN_COMPARABLES:
-        reference = median(prices)
-        delta = _percent(price, reference)
-        cheapest_delta = _percent(price, cheapest)
-        state, reason = "wait", "comparable_listings_nearby"
-        if delta <= -MEDIAN_BAND and cheapest_delta <= -CHEAPEST_BAND:
-            state, reason = "consider", "discount_to_comparable_listings"
-        elif delta >= MEDIAN_BAND and cheapest_delta >= CHEAPEST_BAND:
-            state, reason = "above_market", "premium_to_comparable_listings"
-        return ListingEstimate(
-            state, "comparable_listings", reason, currency,
-            comparable_count=len(prices), reference_price=reference, nearest_price=nearest,
-            cheapest_price=cheapest, delta_percent=delta, symbol_match=symbol_match,
-        )
+    same_width = [peer for peer in peers if peer.same_width]
+    same_symbol = [peer for peer in peers if peer.same_symbol]
+    broader = next((group for group in (same_width, same_symbol, peers) if len(group) >= MIN_BROADER), peers)
+    broad_result = _active_result(price, currency, broader, exact=False)
+    if broad_result is not None and broad_result.state != "insufficient":
+        return broad_result
 
     collection_floor = _price(floor)
-    rarity_fields = ("model_rarity", "backdrop_rarity", "symbol_rarity")
-    if collection_floor is not None and collection_floor <= price and all(_common_rarity(lot, field) is not None for field in rarity_fields):
+    if collection_floor is not None:
         delta = _percent(price, collection_floor)
-        cheaper_floor = delta >= MEDIAN_BAND
-        return ListingEstimate(
-            "wait" if cheaper_floor else "insufficient", "collection_floor",
-            "collection_floor_cheaper" if cheaper_floor else "collection_floor_only", currency,
-            comparable_count=len(prices), reference_price=collection_floor, nearest_price=nearest,
-            cheapest_price=cheapest, delta_percent=delta, symbol_match=symbol_match if prices else None,
-        )
-    return ListingEstimate(
-        "insufficient", "comparable_listings" if prices else "none", "too_few_comparables", currency,
-        comparable_count=len(prices), nearest_price=nearest, cheapest_price=cheapest,
-        symbol_match=symbol_match if prices else None,
-    )
+        rarity_fields = ("model_rarity", "backdrop_rarity", "symbol_rarity")
+        ordinary_traits = has_traits and all(_common_rarity(lot, field) is not None for field in rarity_fields)
+        if ordinary and ordinary_traits and abs(delta) <= NEAR_FLOOR_BAND:
+            return ListingEstimate(
+                "consider", "collection_floor", "near_collection_floor", currency,
+                comparable_count=len(peers), reference_price=collection_floor, delta_percent=delta,
+            )
+        if collection_floor <= price and broad_result is None:
+            return ListingEstimate(
+                "insufficient", "collection_floor", "collection_floor_only", currency,
+                comparable_count=len(peers), reference_price=collection_floor,
+            )
+
+    if broad_result is not None:
+        return broad_result
+    reason = "too_few_comparables"
+    if not serial or not has_traits:
+        reason = "missing_lot_details"
+    return ListingEstimate("insufficient", "none", reason, currency, comparable_count=len(peers))

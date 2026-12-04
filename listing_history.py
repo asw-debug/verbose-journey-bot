@@ -19,6 +19,8 @@ import aiosqlite
 _RETENTION = 90 * 24 * 60 * 60
 _PRUNE_INTERVAL = 30 * 60
 _MAX_ROWS = 100_000
+_COMPARABLE_RETENTION = 14 * 24 * 60 * 60
+_MAX_COMPARABLES = 100
 _URL_GIFT = re.compile(r"/nft/([a-zA-Z0-9]{1,80})-([0-9]{1,18})/?")
 _SIMPLE_COLLECTION = re.compile(r"[a-zA-Z0-9]+(?:[ '._-]+[a-zA-Z0-9]+)*")
 _NUMBER = re.compile(r"#?([0-9]{1,18})")
@@ -37,6 +39,24 @@ CREATE INDEX IF NOT EXISTS listing_observations_gift_seen
     ON listing_observations(gift_key, last_seen DESC);
 CREATE INDEX IF NOT EXISTS listing_observations_seen
     ON listing_observations(last_seen DESC);
+CREATE TABLE IF NOT EXISTS comparable_asks (
+    market TEXT NOT NULL,
+    gift_key TEXT NOT NULL,
+    listing_id TEXT NOT NULL,
+    collection TEXT NOT NULL,
+    number TEXT NOT NULL,
+    model TEXT NOT NULL,
+    backdrop TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    symbol_rarity REAL,
+    price_unit TEXT NOT NULL,
+    price_ton REAL NOT NULL CHECK (price_ton > 0),
+    last_seen REAL NOT NULL,
+    PRIMARY KEY (market, gift_key)
+);
+CREATE INDEX IF NOT EXISTS comparable_asks_traits
+    ON comparable_asks(market, collection, model, backdrop, last_seen DESC);
+CREATE INDEX IF NOT EXISTS comparable_asks_seen ON comparable_asks(last_seen DESC);
 """
 
 _PREVIOUS = """
@@ -54,6 +74,17 @@ INSERT INTO listing_observations (gift_key, market, listing_id, price, listed_at
 VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(gift_key, market, listing_id, price, listed_at)
 DO UPDATE SET last_seen = MAX(listing_observations.last_seen, excluded.last_seen)
+"""
+
+_SAVE_COMPARABLE = """
+INSERT INTO comparable_asks (market, gift_key, listing_id, collection, number, model, backdrop,
+                             symbol, symbol_rarity, price_unit, price_ton, last_seen)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(market, gift_key) DO UPDATE SET
+    listing_id = excluded.listing_id, symbol = excluded.symbol,
+    symbol_rarity = excluded.symbol_rarity, price_unit = excluded.price_unit,
+    price_ton = excluded.price_ton, last_seen = excluded.last_seen
+WHERE excluded.last_seen >= comparable_asks.last_seen
 """
 
 
@@ -85,6 +116,20 @@ class _Sample:
     listing_id: str
     price: float
     listed_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class ComparableAsk:
+    market: str
+    id: str
+    collection: str
+    number: str
+    model: str
+    backdrop: str
+    symbol: str
+    symbol_rarity: float | None
+    price_unit: str
+    price_ton: float
 
 
 class ListingHistory:
@@ -125,8 +170,16 @@ class ListingHistory:
     ) -> dict[tuple[str, str], ListingObservation]:
         """Looks up prior prices first, then records all valid observations in this batch."""
         reports = [sample for sample in map(_sample, report_for) if sample is not None]
-        sampled = [sample for sample in map(_sample, lots) if sample is not None]
-        samples = dict.fromkeys([*sampled, *reports])
+        samples = dict.fromkeys(reports)
+        comparable = {}
+        for lot in (*lots, *report_for):
+            sample = _sample(lot)
+            if sample is None:
+                continue
+            samples[sample] = None
+            traits = _comparable_fields(lot, sample)
+            if traits is not None:
+                comparable[(sample.market, sample.gift_key)] = traits
         if not samples:
             return {}
 
@@ -147,6 +200,7 @@ class ListingHistory:
                     _SAVE,
                     ((item.gift_key, item.market, item.listing_id, item.price, item.listed_at, now) for item in samples),
                 )
+                await db.executemany(_SAVE_COMPARABLE, ((*fields, now) for fields in comparable.values()))
                 if should_prune:
                     await self._prune(db, now)
                 await db.commit()
@@ -156,6 +210,30 @@ class ListingHistory:
             if should_prune:
                 self._next_prune = time.monotonic() + _PRUNE_INTERVAL
             return previous
+
+    async def comparable_asks(self, lot: _Lot) -> list[ComparableAsk]:
+        """Return the last observed ask per gift from the same model and backdrop."""
+        sample = _sample(lot)
+        if sample is None:
+            return []
+        fields = _comparable_fields(lot, sample)
+        if fields is None:
+            return []
+        parameters = (fields[0], fields[3], fields[5], fields[6], sample.gift_key,
+                      time.time() - _COMPARABLE_RETENTION, _MAX_COMPARABLES)
+        async with self._lock:
+            if self._db is None:
+                return []
+            async with self._db.execute(
+                """SELECT market, listing_id, collection, number, model, backdrop,
+                          symbol, symbol_rarity, price_unit, price_ton
+                   FROM comparable_asks
+                   WHERE market = ? AND collection = ? AND model = ? AND backdrop = ?
+                     AND gift_key != ? AND last_seen >= ?
+                   ORDER BY last_seen DESC LIMIT ?""",
+                parameters,
+            ) as cursor:
+                return [ComparableAsk(*row) for row in await cursor.fetchall()]
 
     @staticmethod
     async def _previous(db: aiosqlite.Connection, sample: _Sample, now: float) -> ListingObservation | None:
@@ -181,6 +259,13 @@ class ListingHistory:
             """DELETE FROM listing_observations WHERE rowid IN (
                 SELECT rowid FROM listing_observations
                 ORDER BY last_seen DESC, rowid DESC LIMIT -1 OFFSET ?
+            )""",
+            (_MAX_ROWS,),
+        )
+        await db.execute("DELETE FROM comparable_asks WHERE last_seen < ?", (now - _COMPARABLE_RETENTION,))
+        await db.execute(
+            """DELETE FROM comparable_asks WHERE rowid IN (
+                SELECT rowid FROM comparable_asks ORDER BY last_seen DESC LIMIT -1 OFFSET ?
             )""",
             (_MAX_ROWS,),
         )
@@ -261,3 +346,25 @@ def _sample(lot: _Lot) -> _Sample | None:
     if not key:
         return None
     return _Sample(key, lot.market, lot.id, price, _listed_at(lot.raw))
+
+
+def _trait(lot: _Lot, name: str) -> str:
+    value = getattr(lot, name, None)
+    if not isinstance(value, str) or len(value) > 256:
+        return ""
+    return " ".join(value.casefold().split())
+
+
+def _comparable_fields(lot: _Lot, sample: _Sample) -> tuple | None:
+    collection = _trait(lot, "collection")
+    number = _number(lot.number)
+    model = _trait(lot, "model")
+    backdrop = _trait(lot, "backdrop")
+    symbol = _trait(lot, "symbol")
+    if not all((collection, number, model, backdrop, symbol)):
+        return None
+    rarity = getattr(lot, "symbol_rarity", None)
+    if type(rarity) not in (float, int) or not 0 < rarity <= 100:
+        rarity = None
+    return (sample.market, sample.gift_key, sample.listing_id, collection, number, model,
+            backdrop, symbol, rarity, lot.price_unit.strip().upper(), sample.price)

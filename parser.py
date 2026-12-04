@@ -50,6 +50,10 @@ _COMPARABLE_COOLDOWN = 15.0
 _COMPARABLE_CACHE_TTL = 20.0
 _COMPARABLE_CACHE_SIZE = 64
 _ACCOUNT_INTERVAL = 1.05
+_BACKDROP_LIMIT = 50
+_BACKDROP_TTL = 60.0
+_DARK_FILTERS = {"Onyx": "Onyx Black", "Black": "Black"}
+_DARK_BACKDROPS = {"onyx black": "Onyx", "onyx": "Onyx", "black": "Black"}
 
 
 @dataclass
@@ -81,6 +85,30 @@ class Lot:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class _ActiveSample:
+    candidates: list[Lot]
+    complete: bool
+    truncated: bool
+
+
+@dataclass(slots=True)
+class _BackdropSnapshot:
+    refresh_at: float
+    prices: dict[str, tuple[float, float]]
+    pending: tuple[str, ...]
+
+    def fresh_prices(self, now: float) -> dict[str, float]:
+        return {key: price for key, (price, expires) in self.prices.items() if now < expires}
+
+
+@dataclass(frozen=True, slots=True)
+class _ComparableSnapshot:
+    refresh_at: float
+    expires_at: float
+    candidates: tuple[Lot, ...]
+
+
 class PortalsParser:
     """ходит в portal-market.com и отдаёт только новые лоты."""
 
@@ -103,7 +131,8 @@ class PortalsParser:
         self._last_feed_finished: float | None = None
         self._comparable_inflight = False
         self._next_comparable = 0.0
-        self._comparable_cache: OrderedDict[tuple[str, ...], tuple[float, tuple[Lot, ...]]] = OrderedDict()
+        self._comparable_cache: OrderedDict[tuple[str, ...], _ComparableSnapshot] = OrderedDict()
+        self._backdrop_cache: OrderedDict[tuple[str, ...], _BackdropSnapshot] = OrderedDict()
 
     async def start(self) -> None:
         # chrome-отпечаток: у Portals тоже стоит защита от голых запросов
@@ -265,6 +294,124 @@ class PortalsParser:
 
     async def comparable_listings(self, lot: Lot) -> list[Lot] | None:
         """Returns a recent sample of active listings with the same model and backdrop."""
+        target = self._active_target(lot)
+        if target is None or not target[3]:
+            return None
+        key = self._active_key(target)
+        cached = self._comparable_cache.get(key)
+        if cached:
+            self._comparable_cache.move_to_end(key)
+            if time.monotonic() < cached.refresh_at:
+                return list(cached.candidates)
+        sample = await self._active_listings(target, (target[3],), limit=_COMPARABLE_LIMIT)
+        if sample is None:
+            if cached and time.monotonic() < cached.expires_at:
+                return list(cached.candidates)
+            return None
+        candidates = sample.candidates
+        self._remember_comparables(key, candidates)
+        return candidates
+
+    async def backdrop_floors(self, lot: Lot) -> dict[str, float] | None:
+        """Returns GRAM floors found for this model on Onyx Black, Black and its current backdrop."""
+        target = self._active_target(lot)
+        if target is None:
+            return None
+        key = self._active_key(target)
+        cached = self._backdrop_cache.get(key)
+        now = time.monotonic()
+        if cached:
+            self._backdrop_cache.move_to_end(key)
+            if now < cached.refresh_at:
+                if cached.pending and now >= self._next_comparable:
+                    await self._recover_backdrop(target, key, cached)
+                return cached.fresh_prices(time.monotonic())
+
+        current = key[3]
+        backdrops = tuple(_DARK_FILTERS.values())
+        if current and current not in {"onyx black", "black"}:
+            backdrops += (target[3],)
+        sample = await self._active_listings(target, backdrops, limit=_BACKDROP_LIMIT)
+        if sample is None:
+            return (cached.fresh_prices(time.monotonic()) or None) if cached else None
+        prices = self._backdrop_prices(sample.candidates, current)
+        expires = time.monotonic() + _BACKDROP_TTL
+        observed = cached.prices.copy() if cached and sample.truncated else {}
+        observed.update({color: (price, expires) for color, price in prices.items()})
+        pending = tuple(color for color in _DARK_FILTERS if color not in prices) if sample.truncated else ()
+        cache = _BackdropSnapshot(expires, observed, pending)
+        self._backdrop_cache[key] = cache
+        self._backdrop_cache.move_to_end(key)
+        if len(self._backdrop_cache) > _COMPARABLE_CACHE_SIZE:
+            self._backdrop_cache.popitem(last=False)
+        self._seed_backdrop_comparables(key, sample)
+        return cache.fresh_prices(time.monotonic())
+
+    async def _recover_backdrop(
+        self, target: tuple[str, str, str, str], key: tuple[str, str, str, str], cached: _BackdropSnapshot,
+    ) -> None:
+        color, *remaining = cached.pending
+        backdrop = _DARK_FILTERS[color]
+        last_cooldown = self._next_comparable
+        sample = await self._active_listings(target, (backdrop,), limit=_COMPARABLE_LIMIT)
+        if sample is None:
+            if self._next_comparable > last_cooldown:
+                cached.pending = (*remaining, color)
+            return
+
+        prices = self._backdrop_prices(sample.candidates, key[3])
+        expires = time.monotonic() + _BACKDROP_TTL
+        is_current = _comparison_label(backdrop) == key[3]
+        if color not in prices and sample.truncated:
+            remaining.append(color)
+        else:
+            for label in (color, "Current") if is_current else (color,):
+                if label in prices:
+                    cached.prices[label] = prices[label], expires
+                else:
+                    cached.prices.pop(label, None)
+        cached.pending = tuple(remaining)
+        if is_current:
+            self._seed_backdrop_comparables(key, sample)
+
+    @staticmethod
+    def _backdrop_prices(candidates: list[Lot], current: str) -> dict[str, float]:
+        prices: dict[str, float] = {}
+        for candidate in candidates:
+            backdrop = _comparison_label(candidate.backdrop)
+            amount = candidate.price_ton
+            if amount is None:
+                continue
+            dark = _DARK_BACKDROPS.get(backdrop)
+            if dark:
+                prices.setdefault(dark, amount)
+            if backdrop == current:
+                prices.setdefault("Current", amount)
+        return prices
+
+    def _seed_backdrop_comparables(self, key: tuple[str, str, str, str], sample: _ActiveSample) -> None:
+        current = key[3]
+        if not current:
+            return
+        candidates = [lot for lot in sample.candidates if _comparison_label(lot.backdrop) == current]
+        if not candidates and not sample.complete:
+            return
+        lifetime = _COMPARABLE_CACHE_TTL
+        if not sample.complete and len(candidates) < _COMPARABLE_LIMIT:
+            # Use valid partial rows through the cooldown, then allow an exact search.
+            lifetime = min(lifetime, max(0.0, self._next_comparable - time.monotonic()))
+        self._remember_comparables(key, candidates[:_COMPARABLE_LIMIT], lifetime=lifetime)
+
+    def _remember_comparables(
+        self, key: tuple[str, ...], candidates: list[Lot], *, lifetime: float = _COMPARABLE_CACHE_TTL,
+    ) -> None:
+        now = time.monotonic()
+        self._comparable_cache[key] = _ComparableSnapshot(now + lifetime, now + _COMPARABLE_CACHE_TTL, tuple(candidates))
+        self._comparable_cache.move_to_end(key)
+        if len(self._comparable_cache) > _COMPARABLE_CACHE_SIZE:
+            self._comparable_cache.popitem(last=False)
+
+    def _active_target(self, lot: Lot) -> tuple[str, str, str, str] | None:
         if not self.enabled or not self.token or self.session is None:
             return None
         if time.time() < self._pause_until:
@@ -274,7 +421,7 @@ class PortalsParser:
         collection = (lot.collection or lot.title).strip()
         model = lot.model.strip()
         backdrop = lot.backdrop.strip()
-        if not model or not backdrop or not (collection_id or collection):
+        if not model or not (collection_id or collection):
             return None
         if any(len(label) > 160 for label in (collection, model, backdrop)):
             return None
@@ -282,15 +429,17 @@ class PortalsParser:
         # parse_lot substitutes the title for a missing model in the regular feed.
         if lot.market == "Portals" and lot.raw and lot.model == lot.title and not _attribute(lot.raw, "model")[0]:
             return None
-        collection_key = _comparison_label(collection)
-        model_key = _comparison_label(model)
-        backdrop_key = _comparison_label(backdrop)
-        key = (collection_id, collection_key, model_key, backdrop_key)
+        return collection_id, collection, model, backdrop
+
+    @staticmethod
+    def _active_key(target: tuple[str, str, str, str]) -> tuple[str, str, str, str]:
+        collection_id, collection, model, backdrop = target
+        return collection_id, _comparison_label(collection), _comparison_label(model), _comparison_label(backdrop)
+
+    async def _active_listings(
+        self, target: tuple[str, str, str, str], backdrops: tuple[str, ...], *, limit: int,
+    ) -> _ActiveSample | None:
         now = time.monotonic()
-        cached = self._comparable_cache.get(key)
-        if cached and now - cached[0] < _COMPARABLE_CACHE_TTL:
-            self._comparable_cache.move_to_end(key)
-            return list(cached[1])
         if self._feed_inflight or self._comparable_inflight or now < self._next_comparable:
             return None
 
@@ -309,56 +458,63 @@ class PortalsParser:
             if time.time() < self._pause_until:
                 return None
             self._next_comparable = time.monotonic() + _COMPARABLE_COOLDOWN
-            rows = await self._fetch_comparables(collection_id, collection, model, backdrop)
-            if rows is None:
-                return None
-            candidates = []
-            seen = set()
-            for entry in rows[:_COMPARABLE_LIMIT]:
-                candidate_id = _collection_uuid(entry)
-                if collection_id and candidate_id and candidate_id != collection_id:
-                    continue
-                if entry.get("status", "listed") != "listed":
-                    continue
-                if _comparison_label(_attribute(entry, "model")[0]) != model_key:
-                    continue
-                if _comparison_label(_attribute(entry, "backdrop")[0]) != backdrop_key:
-                    continue
-                amount = entry.get("price")
-                try:
-                    candidate = self.parse_lot(entry)
-                    if candidate is None or candidate.id in seen:
-                        continue
-                    # The Partners API publishes decimal GRAM, including large amounts.
-                    value = _as_float(amount) if self.mode == "partners" else candidate.price_ton
-                except (OverflowError, TypeError, ValueError):
-                    continue
-                if (not collection_id or not candidate_id) and _comparison_label(candidate.collection) != collection_key:
-                    continue
-                if isinstance(amount, bool) or value is None or not math.isfinite(value) or value <= 0:
-                    continue
-                candidate.price_ton = value
-                candidate.price_unit = "GRAM"
-                seen.add(candidate.id)
-                candidates.append(candidate)
-
-            candidates.sort(key=lambda item: item.price_ton)
-            self._comparable_cache[key] = (time.monotonic(), tuple(candidates))
-            self._comparable_cache.move_to_end(key)
-            if len(self._comparable_cache) > _COMPARABLE_CACHE_SIZE:
-                self._comparable_cache.popitem(last=False)
-            return candidates
+            collection_id, collection, model, _ = target
+            sample = await self._fetch_comparables(collection_id, collection, model, backdrops, limit=limit)
         finally:
             self._comparable_inflight = False
+        if sample is None:
+            return None
+        rows, total_count = sample
+        complete = total_count is not None and total_count <= min(len(rows), limit)
+        truncated = not complete and (total_count is not None or len(rows) >= limit)
+        backdrop_keys = {_comparison_label(value) for value in backdrops}
+        candidates = self._match_active(rows[:limit], self._active_key(target), backdrop_keys)
+        return _ActiveSample(candidates, complete, truncated)
+
+    def _match_active(
+        self, rows: list[dict[str, Any]], key: tuple[str, str, str, str], backdrop_keys: set[str],
+    ) -> list[Lot]:
+        collection_id, collection_key, model_key, _ = key
+        candidates = []
+        seen = set()
+        for entry in rows:
+            candidate_id = _collection_uuid(entry)
+            if collection_id and candidate_id and candidate_id != collection_id:
+                continue
+            if entry.get("status", "listed") != "listed":
+                continue
+            if _comparison_label(_attribute(entry, "model")[0]) != model_key:
+                continue
+            if _comparison_label(_attribute(entry, "backdrop")[0]) not in backdrop_keys:
+                continue
+            amount = entry.get("price")
+            try:
+                candidate = self.parse_lot(entry)
+                if candidate is None or candidate.id in seen:
+                    continue
+                # The Partners API publishes decimal GRAM, including large amounts.
+                value = _as_float(amount) if self.mode == "partners" else candidate.price_ton
+            except (OverflowError, TypeError, ValueError):
+                continue
+            if (not collection_id or not candidate_id) and _comparison_label(candidate.collection) != collection_key:
+                continue
+            if isinstance(amount, bool) or value is None or not math.isfinite(value) or value <= 0:
+                continue
+            candidate.price_ton = value
+            candidate.price_unit = "GRAM"
+            seen.add(candidate.id)
+            candidates.append(candidate)
+        candidates.sort(key=lambda item: item.price_ton)
+        return candidates
 
     async def _fetch_comparables(
-        self, collection_id: str, collection: str, model: str, backdrop: str,
-    ) -> list[dict[str, Any]] | None:
+        self, collection_id: str, collection: str, model: str, backdrops: tuple[str, ...], *, limit: int,
+    ) -> tuple[list[dict[str, Any]], int | None] | None:
         if self.session is None:
             return None
         params = {
-            "offset": "0", "limit": str(_COMPARABLE_LIMIT), "status": "listed", "sort_by": "price asc",
-            "filter_by_models": model, "filter_by_backdrops": backdrop,
+            "offset": "0", "limit": str(limit), "status": "listed", "sort_by": "price asc",
+            "filter_by_models": model, "filter_by_backdrops": ",".join(backdrops),
         }
         if collection_id:
             params["collection_ids" if self.mode == "web" else "collection_id"] = collection_id
@@ -376,7 +532,12 @@ class PortalsParser:
                 return None
             if response.status_code != 200 or len(response.content) > 512 * 1024:
                 return None
-            return _gift_rows(json.loads(response.content))
+            data = json.loads(response.content)
+            rows = _gift_rows(data)
+            if rows is None:
+                return None
+            count = data.get("total_count") if isinstance(data, dict) else None
+            return rows, count if type(count) is int and count >= 0 else None
         except Exception as error:
             logger.debug("[PORTALS] аналоги временно недоступны ({})", type(error).__name__)
             return None

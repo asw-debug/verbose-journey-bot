@@ -49,7 +49,7 @@ def format_lot(lot: Lot, notes: list[str] | None = None) -> str:
         lines.append(f"цена: <b>{' / '.join(prices)}</b>")
     if lot.floor_ton is not None:
         floor = f"{lot.floor_ton:.4f}".rstrip("0").rstrip(".")
-        floor_line = f"флор: {floor} {unit}"
+        floor_line = f"флор коллекции: {floor} {unit}"
         if lot.discount_percent is not None:
             sign = "+" if lot.discount_percent < 0 else "−"
             floor_line += f" ({sign}{abs(lot.discount_percent):.1f}% к флору)"

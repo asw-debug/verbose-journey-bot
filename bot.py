@@ -32,6 +32,7 @@ from loguru import logger
 
 import config
 from alerts import send_lot
+from gift_colors import GiftColors
 from gram_rate import GramRate
 from handlers import router
 from listing_history import ListingHistory
@@ -191,6 +192,7 @@ async def _deliver(
     try:
         notes = await insights.annotate(
             outgoing, lots + parser.latest, comparable_fetch=parser.comparable_listings,
+            floor_fetch=getattr(parser, "backdrop_floors", None),
         )
     except Exception as error:
         logger.debug("Дополнительные данные лота недоступны ({})", type(error).__name__)
@@ -333,7 +335,7 @@ async def main(
         insights = MarketInsights(
             GramRate(http, demo_api_key=config.COINGECKO_DEMO_API_KEY), sales,
             ListingHistory(config.DATA_DIR / "listing-history.sqlite"),
-            has_sale_access=sales.configured,
+            has_sale_access=sales.configured, colors=GiftColors(http),
         )
         stack.push_async_callback(insights.close)
         await insights.open()
